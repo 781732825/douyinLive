@@ -30,7 +30,9 @@ const (
 	// downstreamReadMaxPayloadSize limits client messages because the local
 	// WebSocket protocol only accepts the small text heartbeat "ping".
 	// downstreamReadMaxPayloadSize 限制下游客户端消息；本地协议只接受很小的文本心跳 "ping"。
-	downstreamReadMaxPayloadSize = 4 << 10
+	downstreamReadMaxPayloadSize   = 4 << 10
+	downstreamCompressionThreshold = 512
+	downstreamDeflateExtension     = "permessage-deflate"
 	// downstreamHandshakeTimeout bounds the local WebSocket upgrade handshake.
 	// downstreamHandshakeTimeout 限制本地 WebSocket 升级握手耗时。
 	downstreamHandshakeTimeout = 5 * time.Second
@@ -53,6 +55,8 @@ type App struct {
 	runningPort  string
 	ready        chan struct{}
 	metrics      *apiMetrics
+	cli          *cliGateway
+	cancel       context.CancelFunc
 	shutdownOnce sync.Once
 	shutdownErr  error
 }
@@ -119,6 +123,12 @@ func newApp(ctx context.Context, config *Config, logger *appLogger, buildInfo Bu
 	if config.Cookie.useStoredSet || config.Cookie.UseStored {
 		useStoredCookie = boolPtr(config.Cookie.UseStored)
 	}
+	metrics := newAPIMetrics()
+	gateway, err := newCLIGateway(config.API, metrics)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	roomManager := NewRoomManagerWithOptions(RoomManagerOptions{
 		Logger: logger, Unknown: config.Unknown, Cookie: config.Cookie.Douyin,
 		RoomCookies: config.Cookie.Rooms, SignProvider: config.Sign.Provider,
@@ -127,10 +137,11 @@ func newApp(ctx context.Context, config *Config, logger *appLogger, buildInfo Bu
 		ProxyURL: config.Proxy.URL, RoomProxies: config.Proxy.Rooms,
 		ProtocolMode: config.Protocol.Mode,
 	})
-	metrics := newAPIMetrics()
 	roomManager.metrics = metrics
 	return &App{
 		ctx:         ctx,
+		cancel:      cancel,
+		cli:         gateway,
 		logger:      logger,
 		config:      config,
 		buildInfo:   buildInfo,
@@ -172,6 +183,19 @@ func (a *App) Run() error {
 		}()
 	}
 
+	a.startCLIDiscovery()
+	if a.config.API.CLIAutoUpdate {
+		updateCtx, cancel := context.WithCancel(a.ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.watchCLIUpdates(updateCtx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 	close(a.ready)
 	a.logger.Info("WebSocket 服务监听中", "port", a.runningPort)
 	return a.httpServer.Serve(listener)
@@ -257,6 +281,9 @@ func (a *App) Shutdown() error {
 		return nil
 	}
 	a.shutdownOnce.Do(func() {
+		if a.cancel != nil {
+			a.cancel()
+		}
 		a.logger.Info("正在关闭 RoomManager")
 		if a.roomManager != nil {
 			a.roomManager.Close()
@@ -268,6 +295,12 @@ func (a *App) Shutdown() error {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			a.shutdownErr = a.httpServer.Shutdown(shutdownCtx)
+			if a.shutdownErr != nil {
+				_ = a.httpServer.Close()
+			}
+		}
+		if a.cli != nil {
+			a.cli.close()
 		}
 	})
 	return a.shutdownErr
@@ -330,9 +363,20 @@ func (a *App) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 func downstreamServerOption() *gws.ServerOption {
 	return &gws.ServerOption{
-		ParallelEnabled:     false,
-		Recovery:            gws.Recovery,
-		PermessageDeflate:   gws.PermessageDeflate{Enabled: true},
+		ParallelEnabled: false,
+		Recovery:        gws.Recovery,
+		PermessageDeflate: gws.PermessageDeflate{
+			Enabled:   true,
+			Threshold: downstreamCompressionThreshold,
+			PoolSize:  1, // Each upgrader serves one connection.
+		},
+		Authorize: func(r *http.Request, session gws.SessionStorage) bool {
+			// Match the extension check used by the gws upgrader.
+			if strings.Contains(r.Header.Get("Sec-WebSocket-Extensions"), downstreamDeflateExtension) {
+				session.Store(downstreamDeflateExtension, true)
+			}
+			return true
+		},
 		ReadMaxPayloadSize:  downstreamReadMaxPayloadSize,
 		WriteMaxPayloadSize: maxClientMessageBytes,
 		HandshakeTimeout:    downstreamHandshakeTimeout,
